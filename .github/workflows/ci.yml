@@ -1,0 +1,20 @@
+name: PGteria CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run Automated Critical Business Rule Suite
+        working-directory: ./backend
+        run: PYTHONPATH=. python3 -m unittest discover -s tests -p "test_*.py" -v

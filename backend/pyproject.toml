@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pgteria-backend"
+version = "1.0.0"
+description = "PGteria Multi-Tenant PG Management SaaS Backend (FastAPI + SQLAlchemy 2.0)"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.110.0",
+    "uvicorn[standard]>=0.29.0",
+    "sqlalchemy>=2.0.29",
+    "pydantic>=2.7.0",
+    "pydantic-settings>=2.2.1",
+    "alembic>=1.13.1",
+    "psycopg[binary]>=3.1.18",
+    "redis>=5.0.3",
+]
