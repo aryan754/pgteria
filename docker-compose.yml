@@ -33,6 +33,14 @@ services:
     container_name: pgteria-backend
     restart: unless-stopped
     env_file: .env.example
+    environment:
+      POSTGRES_SERVER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pgteria_dev_secret}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-pgteria}:${POSTGRES_PASSWORD:-pgteria_dev_secret}@postgres:5432/${POSTGRES_DB:-pgteria_db}
+      REDIS_URL: redis://redis:6379/0
+      SQLITE_DB_PATH: /app/data/pgteria.db
+    volumes:
+      - pgteria_appdata:/app/data
     ports:
       - "8000:8000"
     depends_on:
@@ -45,6 +53,8 @@ services:
     build:
       context: ./frontend
       dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_BASE_URL: http://localhost:8000/api/v1
     container_name: pgteria-frontend
     restart: unless-stopped
     environment:
@@ -56,3 +66,4 @@ services:
 
 volumes:
   pgteria_pgdata:
+  pgteria_appdata:

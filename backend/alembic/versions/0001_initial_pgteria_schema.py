@@ -5,7 +5,7 @@ Revises: None
 Create Date: 2026-11-13
 """
 from alembic import op
-import sqlalchemy as sa
+from app.models.entities import Base
 
 revision = "0001_initial_pgteria"
 down_revision = None
@@ -14,13 +14,42 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.execute("CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\";")
-    # Partial unique index enforcing at most one ACTIVE tenancy per bed
-    op.execute("""
-        -- Enforced on tenancies table creation:
-        -- CREATE UNIQUE INDEX uq_tenancies_one_active_per_bed ON tenancies (bed_id) WHERE status = 'ACTIVE';
-    """)
+    bind = op.get_bind()
+    if bind.dialect.name == "postgresql":
+        op.execute('CREATE EXTENSION IF NOT EXISTS "uuid-ossp";')
+
+    Base.metadata.create_all(bind=bind)
+
+    if bind.dialect.name == "postgresql":
+        op.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_tenancies_one_active_per_tenant
+            ON tenancies (tenant_id) WHERE status = 'ACTIVE';
+            """
+        )
+        # Enable Row-Level Security on core tenant-isolated tables
+        for table_name in ("properties", "tenants", "tenancies", "payments", "rent_obligations"):
+            op.execute(f"ALTER TABLE {table_name} ENABLE ROW LEVEL SECURITY;")
+            op.execute(
+                f"""
+                DO $$
+                BEGIN
+                    IF NOT EXISTS (
+                        SELECT 1 FROM pg_policies WHERE tablename = '{table_name}' AND policyname = 'org_isolation_{table_name}'
+                    ) THEN
+                        CREATE POLICY org_isolation_{table_name} ON {table_name}
+                        USING (
+                            current_setting('app.current_org_id', true) IS NULL
+                            OR current_setting('app.current_org_id', true) = ''
+                            OR organization_id = current_setting('app.current_org_id', true)::uuid
+                        );
+                    END IF;
+                END
+                $$;
+                """
+            )
 
 
 def downgrade() -> None:
-    pass
+    bind = op.get_bind()
+    Base.metadata.drop_all(bind=bind)

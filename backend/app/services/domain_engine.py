@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import secrets
 import sqlite3
 import threading
@@ -96,6 +97,10 @@ class PGteriaServiceEngine:
 
     def __init__(self, db_path: str = ":memory:") -> None:
         self._lock = threading.RLock()
+        if db_path != ":memory:":
+            parent = os.path.dirname(os.path.abspath(db_path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
         self.conn = sqlite3.connect(db_path, check_same_thread=False, isolation_level=None)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON;")
@@ -387,6 +392,11 @@ class PGteriaServiceEngine:
             before_state TEXT,
             after_state TEXT,
             created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS revoked_tokens (
+            jti TEXT PRIMARY KEY,
+            expires_at INTEGER NOT NULL
         );
         """
         self.conn.executescript(ddl)
@@ -1201,3 +1211,750 @@ class PGteriaServiceEngine:
                 "UPDATE complaints SET status = ?, resolved_at = ?, resolution_notes = ? WHERE id = ?",
                 (new_status, resolved_at, resolution_notes, complaint_id),
             )
+
+    # --- Full-Stack Auth, Query & Analytics Methods ---
+    def _get_effective_permissions(self, role_code: str, custom_permissions: List[str]) -> List[str]:
+        allowed = set(ROLE_PERMISSIONS.get(role_code, set()))
+        allowed.update(custom_permissions)
+        return sorted(allowed)
+
+    def _get_scoped_property_ids(self, actor: ActorContext) -> Optional[List[str]]:
+        membership = self.conn.execute(
+            "SELECT role_code, scoped_property_ids FROM organization_memberships WHERE organization_id = ? AND user_id = ? AND is_active = 1",
+            (actor.organization_id, actor.user_id),
+        ).fetchone()
+        if not membership:
+            raise CrossOrganizationAccessError("Actor is not an active member of the target organization.")
+        if membership["role_code"] in ("PROPERTY_MANAGER", "STAFF"):
+            scoped = json.loads(membership["scoped_property_ids"])
+            return scoped if scoped else None
+        return None
+
+    def authenticate_user(self, email: str, password: str) -> Dict[str, Any]:
+        user = self.conn.execute(
+            "SELECT * FROM users WHERE LOWER(email) = LOWER(?) AND is_active = 1",
+            (email.strip(),),
+        ).fetchone()
+        if not user or not self.verify_password(password, user["password_hash"]):
+            raise AuthenticationError("Invalid email or password.")
+
+        rows = self.conn.execute(
+            """SELECT om.*, o.name AS org_name, o.slug AS org_slug, o.city AS org_city
+               FROM organization_memberships om
+               JOIN organizations o ON o.id = om.organization_id
+               WHERE om.user_id = ? AND om.is_active = 1 AND o.is_active = 1""",
+            (user["id"],),
+        ).fetchall()
+        if not rows:
+            raise AuthenticationError("No active organization membership found for user.")
+
+        memberships = []
+        for r in rows:
+            custom_perms = json.loads(r["custom_permissions"])
+            memberships.append({
+                "organization_id": r["organization_id"],
+                "organization_name": r["org_name"],
+                "organization_slug": r["org_slug"],
+                "city": r["org_city"],
+                "role": r["role_code"],
+                "scoped_property_ids": json.loads(r["scoped_property_ids"]),
+                "permissions": self._get_effective_permissions(r["role_code"], custom_perms),
+            })
+
+        return {
+            "user": {
+                "id": user["id"],
+                "email": user["email"],
+                "phone": user["phone"],
+                "full_name": user["full_name"],
+            },
+            "memberships": memberships,
+        }
+
+    def get_actor_profile(self, user_id: str, organization_id: str) -> Dict[str, Any]:
+        user = self.conn.execute(
+            "SELECT id, email, phone, full_name, is_active FROM users WHERE id = ? AND is_active = 1",
+            (user_id,),
+        ).fetchone()
+        if not user:
+            raise AuthenticationError("User not found or inactive.")
+
+        membership = self.conn.execute(
+            """SELECT om.*, o.name AS org_name, o.slug AS org_slug, o.city AS org_city
+               FROM organization_memberships om
+               JOIN organizations o ON o.id = om.organization_id
+               WHERE om.user_id = ? AND om.organization_id = ? AND om.is_active = 1 AND o.is_active = 1""",
+            (user_id, organization_id),
+        ).fetchone()
+        if not membership:
+            raise CrossOrganizationAccessError("Actor is not an active member of the target organization.")
+
+        scoped = json.loads(membership["scoped_property_ids"])
+        custom = json.loads(membership["custom_permissions"])
+        actor = ActorContext(
+            user_id=user["id"],
+            organization_id=organization_id,
+            role=membership["role_code"],
+            scoped_property_ids=scoped,
+            custom_permissions=custom,
+        )
+        return {
+            "actor": actor,
+            "user": {
+                "id": user["id"],
+                "email": user["email"],
+                "phone": user["phone"],
+                "full_name": user["full_name"],
+            },
+            "organization": {
+                "id": organization_id,
+                "name": membership["org_name"],
+                "slug": membership["org_slug"],
+                "city": membership["org_city"],
+            },
+            "role": membership["role_code"],
+            "scoped_property_ids": scoped,
+            "permissions": self._get_effective_permissions(membership["role_code"], custom),
+        }
+
+    def revoke_token(self, jti: str, expires_at: int) -> None:
+        with self._lock:
+            self.conn.execute(
+                "INSERT OR IGNORE INTO revoked_tokens (jti, expires_at) VALUES (?, ?)",
+                (jti, expires_at),
+            )
+
+    def is_token_revoked(self, jti: str) -> bool:
+        row = self.conn.execute("SELECT jti FROM revoked_tokens WHERE jti = ?", (jti,)).fetchone()
+        return row is not None
+
+    def list_org_members(self, actor: ActorContext) -> List[Dict[str, Any]]:
+        self._require_permission(actor, "property:read")
+        rows = self.conn.execute(
+            """SELECT om.id, om.user_id, om.role_code, om.scoped_property_ids, om.custom_permissions, om.is_active,
+                      u.full_name, u.email, u.phone, u.created_at
+               FROM organization_memberships om
+               JOIN users u ON u.id = om.user_id
+               WHERE om.organization_id = ?
+               ORDER BY u.created_at DESC""",
+            (actor.organization_id,),
+        ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "user_id": r["user_id"],
+                "full_name": r["full_name"],
+                "email": r["email"],
+                "phone": r["phone"],
+                "role_code": r["role_code"],
+                "scoped_property_ids": json.loads(r["scoped_property_ids"]),
+                "custom_permissions": json.loads(r["custom_permissions"]),
+                "is_active": bool(r["is_active"]),
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    def _compute_property_stats(self, property_id: str) -> Dict[str, Any]:
+        beds = self.conn.execute(
+            """SELECT b.status, b.is_active
+               FROM beds b
+               JOIN rooms r ON r.id = b.room_id
+               JOIN floors f ON f.id = r.floor_id
+               JOIN buildings bl ON bl.id = f.building_id
+               WHERE bl.property_id = ?""",
+            (property_id,),
+        ).fetchall()
+        active_beds = [b for b in beds if b["status"] != "INACTIVE" and b["is_active"] == 1]
+        occupied = sum(1 for b in active_beds if b["status"] == "OCCUPIED")
+        available = sum(1 for b in active_beds if b["status"] == "AVAILABLE")
+        maintenance = sum(1 for b in active_beds if b["status"] == "MAINTENANCE")
+        total_active = len(active_beds)
+        occupancy_pct = round((occupied / total_active) * 100.0, 2) if total_active > 0 else 0.0
+        return {
+            "total_active_beds": total_active,
+            "occupied_beds": occupied,
+            "available_beds": available,
+            "maintenance_beds": maintenance,
+            "occupancy_percentage": occupancy_pct,
+        }
+
+    def list_properties(self, actor: ActorContext) -> List[Dict[str, Any]]:
+        self._require_permission(actor, "property:read")
+        scoped = self._get_scoped_property_ids(actor)
+        rows = self.conn.execute(
+            "SELECT * FROM properties WHERE organization_id = ? ORDER BY name ASC",
+            (actor.organization_id,),
+        ).fetchall()
+        result = []
+        for r in rows:
+            if scoped is not None and r["id"] not in scoped:
+                continue
+            item = dict(r)
+            item.update(self._compute_property_stats(r["id"]))
+            result.append(item)
+        return result
+
+    def get_property_detail(self, actor: ActorContext, property_id: str) -> Dict[str, Any]:
+        prop = self._assert_org_owns("properties", property_id, actor.organization_id)
+        self._require_permission(actor, "property:read", property_id=property_id)
+        item = dict(prop)
+        item.update(self._compute_property_stats(property_id))
+        return item
+
+    def update_property(
+        self,
+        actor: ActorContext,
+        property_id: str,
+        name: Optional[str] = None,
+        address_line: Optional[str] = None,
+        locality: Optional[str] = None,
+        city: Optional[str] = None,
+        gender_policy: Optional[str] = None,
+        status: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            prop = self._assert_org_owns("properties", property_id, actor.organization_id)
+            self._require_permission(actor, "property:write", property_id=property_id)
+            updates = {
+                "name": name if name is not None else prop["name"],
+                "address_line": address_line if address_line is not None else prop["address_line"],
+                "locality": locality if locality is not None else prop["locality"],
+                "city": city if city is not None else prop["city"],
+                "gender_policy": gender_policy if gender_policy is not None else prop["gender_policy"],
+                "status": status if status is not None else prop["status"],
+            }
+            self.conn.execute(
+                """UPDATE properties
+                   SET name = ?, address_line = ?, locality = ?, city = ?, gender_policy = ?, status = ?
+                   WHERE id = ?""",
+                (updates["name"], updates["address_line"], updates["locality"], updates["city"], updates["gender_policy"], updates["status"], property_id),
+            )
+            self._audit(actor.organization_id, actor.user_id, "PROPERTY_UPDATED", "properties", property_id, before_state=dict(prop), after_state=updates)
+            return self.get_property_detail(actor, property_id)
+
+    def deactivate_property(self, actor: ActorContext, property_id: str) -> None:
+        with self._lock:
+            prop = self._assert_org_owns("properties", property_id, actor.organization_id)
+            self._require_permission(actor, "property:deactivate", property_id=property_id)
+            active = self.conn.execute(
+                "SELECT COUNT(*) AS cnt FROM tenancies WHERE property_id = ? AND status IN ('ACTIVE', 'NOTICE_PERIOD')",
+                (property_id,),
+            ).fetchone()
+            if active and active["cnt"] > 0:
+                raise ValidationError("Cannot deactivate property while active tenancies exist.")
+            self.conn.execute("UPDATE properties SET status = 'INACTIVE' WHERE id = ?", (property_id,))
+            self._audit(actor.organization_id, actor.user_id, "PROPERTY_DEACTIVATED", "properties", property_id, before_state={"status": prop["status"]}, after_state={"status": "INACTIVE"})
+
+    def list_buildings(self, actor: ActorContext, property_id: str) -> List[Dict[str, Any]]:
+        self._assert_org_owns("properties", property_id, actor.organization_id)
+        self._require_permission(actor, "property:read", property_id=property_id)
+        rows = self.conn.execute(
+            "SELECT * FROM buildings WHERE property_id = ? AND organization_id = ? ORDER BY code ASC",
+            (property_id, actor.organization_id),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_floors(self, actor: ActorContext, building_id: str) -> List[Dict[str, Any]]:
+        b = self._assert_org_owns("buildings", building_id, actor.organization_id)
+        self._require_permission(actor, "property:read", property_id=b["property_id"])
+        rows = self.conn.execute(
+            "SELECT * FROM floors WHERE building_id = ? AND organization_id = ? ORDER BY floor_number ASC",
+            (building_id, actor.organization_id),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_rooms(self, actor: ActorContext, floor_id: str) -> List[Dict[str, Any]]:
+        fl = self._assert_org_owns("floors", floor_id, actor.organization_id)
+        b = self._assert_org_owns("buildings", fl["building_id"], actor.organization_id)
+        self._require_permission(actor, "property:read", property_id=b["property_id"])
+        rows = self.conn.execute(
+            "SELECT * FROM rooms WHERE floor_id = ? AND organization_id = ? ORDER BY room_number ASC",
+            (floor_id, actor.organization_id),
+        ).fetchall()
+        rooms = []
+        for r in rows:
+            item = dict(r)
+            item["facilities"] = json.loads(r["facilities"])
+            item["occupancy"] = self.get_room_occupancy(actor, r["id"])
+            item["beds"] = self.list_beds(actor, r["id"])
+            rooms.append(item)
+        return rooms
+
+    def list_beds(self, actor: ActorContext, room_id: str) -> List[Dict[str, Any]]:
+        rm = self._assert_org_owns("rooms", room_id, actor.organization_id)
+        fl = self._assert_org_owns("floors", rm["floor_id"], actor.organization_id)
+        b = self._assert_org_owns("buildings", fl["building_id"], actor.organization_id)
+        self._require_permission(actor, "property:read", property_id=b["property_id"])
+        rows = self.conn.execute(
+            """SELECT beds.*, t.id AS tenancy_id, tn.full_name AS occupant_name, tn.id AS occupant_tenant_id
+               FROM beds
+               LEFT JOIN tenancies t ON t.bed_id = beds.id AND t.status IN ('ACTIVE', 'NOTICE_PERIOD')
+               LEFT JOIN tenants tn ON tn.id = t.tenant_id
+               WHERE beds.room_id = ? AND beds.organization_id = ?
+               ORDER BY beds.bed_label ASC""",
+            (room_id, actor.organization_id),
+        ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "organization_id": r["organization_id"],
+                "room_id": r["room_id"],
+                "bed_label": r["bed_label"],
+                "status": r["status"],
+                "is_active": bool(r["is_active"]),
+                "tenancy_id": r["tenancy_id"],
+                "occupant_name": r["occupant_name"],
+                "occupant_tenant_id": r["occupant_tenant_id"],
+            }
+            for r in rows
+        ]
+
+    def get_property_hierarchy(self, actor: ActorContext, property_id: str) -> Dict[str, Any]:
+        prop = self.get_property_detail(actor, property_id)
+        buildings = self.list_buildings(actor, property_id)
+        for b in buildings:
+            floors = self.list_floors(actor, b["id"])
+            for fl in floors:
+                fl["rooms"] = self.list_rooms(actor, fl["id"])
+            b["floors"] = floors
+        prop["buildings"] = buildings
+        return prop
+
+    def list_tenants(self, actor: ActorContext, status: Optional[str] = None, search: Optional[str] = None) -> List[Dict[str, Any]]:
+        self._require_permission(actor, "tenant:read")
+        scoped = self._get_scoped_property_ids(actor)
+        rows = self.conn.execute(
+            """SELECT tn.*,
+                      t.id AS active_tenancy_id,
+                      t.property_id AS active_property_id,
+                      t.bed_id AS active_bed_id,
+                      t.agreed_monthly_rent,
+                      t.agreed_security_deposit,
+                      t.admission_date,
+                      p.name AS property_name,
+                      r.room_number,
+                      b.bed_label
+               FROM tenants tn
+               LEFT JOIN tenancies t ON t.tenant_id = tn.id AND t.status IN ('ACTIVE', 'NOTICE_PERIOD')
+               LEFT JOIN properties p ON p.id = t.property_id
+               LEFT JOIN rooms r ON r.id = t.room_id
+               LEFT JOIN beds b ON b.id = t.bed_id
+               WHERE tn.organization_id = ?
+               ORDER BY tn.full_name ASC""",
+            (actor.organization_id,),
+        ).fetchall()
+        results = []
+        for row in rows:
+            if status and row["status"] != status:
+                continue
+            if scoped is not None and row["active_property_id"] and row["active_property_id"] not in scoped:
+                continue
+            if search:
+                q = search.strip().lower()
+                if q not in row["full_name"].lower() and q not in row["phone"].lower() and (row["email"] or "").lower().find(q) == -1:
+                    continue
+            results.append(dict(row))
+        return results
+
+    def get_tenant_detail(self, actor: ActorContext, tenant_id: str) -> Dict[str, Any]:
+        tn = self._assert_org_owns("tenants", tenant_id, actor.organization_id)
+        self._require_permission(actor, "tenant:read")
+        return dict(tn)
+
+    def update_tenant(
+        self,
+        actor: ActorContext,
+        tenant_id: str,
+        full_name: Optional[str] = None,
+        phone: Optional[str] = None,
+        email: Optional[str] = None,
+        permanent_address: Optional[str] = None,
+        emergency_contact_name: Optional[str] = None,
+        emergency_contact_phone: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            tn = self._assert_org_owns("tenants", tenant_id, actor.organization_id)
+            self._require_permission(actor, "tenant:write")
+            self.conn.execute(
+                """UPDATE tenants
+                   SET full_name = ?, phone = ?, email = ?, permanent_address = ?,
+                       emergency_contact_name = ?, emergency_contact_phone = ?
+                   WHERE id = ?""",
+                (
+                    full_name if full_name is not None else tn["full_name"],
+                    phone if phone is not None else tn["phone"],
+                    email if email is not None else tn["email"],
+                    permanent_address if permanent_address is not None else tn["permanent_address"],
+                    emergency_contact_name if emergency_contact_name is not None else tn["emergency_contact_name"],
+                    emergency_contact_phone if emergency_contact_phone is not None else tn["emergency_contact_phone"],
+                    tenant_id,
+                ),
+            )
+            return self.get_tenant_detail(actor, tenant_id)
+
+    def list_tenancies(self, actor: ActorContext, status: Optional[str] = None, property_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        self._require_permission(actor, "tenant:read")
+        scoped = self._get_scoped_property_ids(actor)
+        rows = self.conn.execute(
+            """SELECT t.*, tn.full_name AS tenant_name, tn.phone AS tenant_phone,
+                      p.name AS property_name, b.name AS building_name, f.floor_name,
+                      r.room_number, bd.bed_label
+               FROM tenancies t
+               JOIN tenants tn ON tn.id = t.tenant_id
+               JOIN properties p ON p.id = t.property_id
+               JOIN buildings b ON b.id = t.building_id
+               JOIN floors f ON f.id = t.floor_id
+               JOIN rooms r ON r.id = t.room_id
+               JOIN beds bd ON bd.id = t.bed_id
+               WHERE t.organization_id = ?
+               ORDER BY t.admission_date DESC""",
+            (actor.organization_id,),
+        ).fetchall()
+        results = []
+        for r in rows:
+            if status and r["status"] != status:
+                continue
+            if property_id and r["property_id"] != property_id:
+                continue
+            if scoped is not None and r["property_id"] not in scoped:
+                continue
+            results.append(dict(r))
+        return results
+
+    def list_admissions(self, actor: ActorContext, property_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        self._require_permission(actor, "tenant:read")
+        scoped = self._get_scoped_property_ids(actor)
+        rows = self.conn.execute(
+            """SELECT a.*, tn.full_name AS tenant_name, tn.phone AS tenant_phone,
+                      t.property_id, t.admission_date, t.agreed_monthly_rent, t.agreed_security_deposit, t.status AS tenancy_status,
+                      p.name AS property_name, r.room_number, bd.bed_label
+               FROM admissions a
+               JOIN tenancies t ON t.id = a.tenancy_id
+               JOIN tenants tn ON tn.id = a.tenant_id
+               JOIN properties p ON p.id = t.property_id
+               JOIN rooms r ON r.id = t.room_id
+               JOIN beds bd ON bd.id = a.bed_id
+               WHERE a.organization_id = ?
+               ORDER BY a.created_at DESC""",
+            (actor.organization_id,),
+        ).fetchall()
+        results = []
+        for r in rows:
+            if property_id and r["property_id"] != property_id:
+                continue
+            if scoped is not None and r["property_id"] not in scoped:
+                continue
+            results.append(dict(r))
+        return results
+
+    def list_obligations(self, actor: ActorContext, tenancy_id: Optional[str] = None, status: Optional[str] = None) -> List[Dict[str, Any]]:
+        self._require_permission(actor, "tenant:read")
+        rows = self.conn.execute(
+            """SELECT ro.*, tn.full_name AS tenant_name, p.name AS property_name
+               FROM rent_obligations ro
+               JOIN tenants tn ON tn.id = ro.tenant_id
+               JOIN properties p ON p.id = ro.property_id
+               WHERE ro.organization_id = ?
+               ORDER BY ro.due_date DESC""",
+            (actor.organization_id,),
+        ).fetchall()
+        results = []
+        for r in rows:
+            if tenancy_id and r["tenancy_id"] != tenancy_id:
+                continue
+            if status and r["status"] != status:
+                continue
+            item = dict(r)
+            item["balance_remaining"] = str(max(Decimal("0.00"), to_inr(r["amount_due"]) - to_inr(r["amount_allocated"])))
+            results.append(item)
+        return results
+
+    def list_payments(self, actor: ActorContext, tenancy_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        self._require_permission(actor, "tenant:read")
+        rows = self.conn.execute(
+            """SELECT pm.*, tn.full_name AS tenant_name, p.name AS property_name
+               FROM payments pm
+               JOIN tenants tn ON tn.id = pm.tenant_id
+               JOIN properties p ON p.id = pm.property_id
+               WHERE pm.organization_id = ?
+               ORDER BY pm.created_at DESC""",
+            (actor.organization_id,),
+        ).fetchall()
+        return [dict(r) for r in rows if not tenancy_id or r["tenancy_id"] == tenancy_id]
+
+    def get_payment_detail(self, actor: ActorContext, payment_id: str) -> Dict[str, Any]:
+        pm = self._assert_org_owns("payments", payment_id, actor.organization_id)
+        self._require_permission(actor, "tenant:read", property_id=pm["property_id"])
+        allocs = self.conn.execute(
+            "SELECT * FROM payment_allocations WHERE payment_id = ?",
+            (payment_id,),
+        ).fetchall()
+        item = dict(pm)
+        item["allocations"] = [dict(a) for a in allocs]
+        return item
+
+    def verify_payment(self, actor: ActorContext, payment_id: str) -> Dict[str, Any]:
+        with self._lock:
+            pm = self._assert_org_owns("payments", payment_id, actor.organization_id)
+            self._require_permission(actor, "payment:verify", property_id=pm["property_id"])
+            if pm["verification_status"] == "REVERSED":
+                raise ValidationError("Reversed payments cannot be verified.")
+            self.conn.execute(
+                "UPDATE payments SET verification_status = 'VERIFIED' WHERE id = ?",
+                (payment_id,),
+            )
+            self._audit(
+                actor.organization_id,
+                actor.user_id,
+                "PAYMENT_VERIFIED",
+                "payments",
+                payment_id,
+                before_state={"verification_status": pm["verification_status"]},
+                after_state={"verification_status": "VERIFIED"},
+            )
+            return self.get_payment_detail(actor, payment_id)
+
+    def get_tenant_full_ledger(self, actor: ActorContext, tenant_id: str) -> Dict[str, Any]:
+        tn = self._assert_org_owns("tenants", tenant_id, actor.organization_id)
+        self._require_permission(actor, "tenant:read")
+        tenancies = self.conn.execute(
+            """SELECT t.*, p.name AS property_name, r.room_number, bd.bed_label
+               FROM tenancies t
+               JOIN properties p ON p.id = t.property_id
+               JOIN rooms r ON r.id = t.room_id
+               JOIN beds bd ON bd.id = t.bed_id
+               WHERE t.tenant_id = ? AND t.organization_id = ?
+               ORDER BY t.admission_date DESC""",
+            (tenant_id, actor.organization_id),
+        ).fetchall()
+
+        obligations = self.conn.execute(
+            "SELECT * FROM rent_obligations WHERE tenant_id = ? AND organization_id = ? ORDER BY due_date DESC",
+            (tenant_id, actor.organization_id),
+        ).fetchall()
+        payments = self.conn.execute(
+            "SELECT * FROM payments WHERE tenant_id = ? AND organization_id = ? ORDER BY created_at DESC",
+            (tenant_id, actor.organization_id),
+        ).fetchall()
+        deposits = self.conn.execute(
+            "SELECT * FROM security_deposits WHERE tenant_id = ? AND organization_id = ?",
+            (tenant_id, actor.organization_id),
+        ).fetchall()
+        adjustments = self.conn.execute(
+            """SELECT ra.* FROM refunds_or_adjustments ra
+               JOIN tenancies t ON t.id = ra.tenancy_id
+               WHERE t.tenant_id = ? AND ra.organization_id = ?
+               ORDER BY ra.created_at DESC""",
+            (tenant_id, actor.organization_id),
+        ).fetchall()
+
+        total_due = sum((to_inr(o["amount_due"]) for o in obligations), Decimal("0.00"))
+        total_allocated = sum((to_inr(o["amount_allocated"]) for o in obligations), Decimal("0.00"))
+        total_rent_paid = sum(
+            (to_inr(p["amount"]) for p in payments if p["verification_status"] != "REVERSED" and p["payment_category"] == "RENT"),
+            Decimal("0.00"),
+        )
+        deposit_held = sum(
+            (to_inr(d["collected_amount"]) - to_inr(d["deducted_amount"]) - to_inr(d["refunded_amount"]) for d in deposits),
+            Decimal("0.00"),
+        )
+        return {
+            "tenant": dict(tn),
+            "tenancies": [dict(t) for t in tenancies],
+            "obligations": [dict(o) for o in obligations],
+            "payments": [dict(p) for p in payments],
+            "security_deposits": [dict(d) for d in deposits],
+            "adjustments": [dict(a) for a in adjustments],
+            "summary": {
+                "total_rent_due": str(total_due),
+                "total_rent_paid": str(total_rent_paid),
+                "total_rent_allocated": str(total_allocated),
+                "outstanding_balance": str(max(Decimal("0.00"), total_due - total_allocated)),
+                "security_deposit_held": str(deposit_held),
+            },
+        }
+
+    def list_food_menus(self, actor: ActorContext, property_id: Optional[str] = None, menu_date: Optional[str] = None) -> List[Dict[str, Any]]:
+        self._require_permission(actor, "property:read")
+        rows = self.conn.execute(
+            """SELECT fm.*, p.name AS property_name
+               FROM food_menus fm
+               JOIN properties p ON p.id = fm.property_id
+               WHERE fm.organization_id = ?
+               ORDER BY fm.menu_date DESC, fm.meal_type ASC""",
+            (actor.organization_id,),
+        ).fetchall()
+        results = []
+        for r in rows:
+            if property_id and r["property_id"] != property_id:
+                continue
+            if menu_date and r["menu_date"] != menu_date:
+                continue
+            item = dict(r)
+            item["is_published"] = bool(r["is_published"])
+            results.append(item)
+        return results
+
+    def update_food_menu(self, actor: ActorContext, menu_id: str, items_description: str, is_published: bool = True) -> Dict[str, Any]:
+        with self._lock:
+            menu = self._assert_org_owns("food_menus", menu_id, actor.organization_id)
+            self._require_permission(actor, "food:manage", property_id=menu["property_id"])
+            self.conn.execute(
+                "UPDATE food_menus SET items_description = ?, is_published = ? WHERE id = ?",
+                (items_description, 1 if is_published else 0, menu_id),
+            )
+            updated = self.conn.execute("SELECT * FROM food_menus WHERE id = ?", (menu_id,)).fetchone()
+            item = dict(updated)
+            item["is_published"] = bool(updated["is_published"])
+            return item
+
+    def create_announcement(
+        self, actor: ActorContext, property_id: str, title: str, description: str, expires_at: Optional[str] = None
+    ) -> str:
+        with self._lock:
+            self._assert_org_owns("properties", property_id, actor.organization_id)
+            self._require_permission(actor, "announcement:manage", property_id=property_id)
+            ann_id = str(uuid.uuid4())
+            now = datetime.now(timezone.utc).isoformat()
+            self.conn.execute(
+                """INSERT INTO announcements (id, organization_id, property_id, title, description, published_at, expires_at, created_by)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (ann_id, actor.organization_id, property_id, title, description, now, expires_at, actor.user_id),
+            )
+            return ann_id
+
+    def list_announcements(self, actor: ActorContext, property_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        self._require_permission(actor, "property:read")
+        rows = self.conn.execute(
+            """SELECT a.*, p.name AS property_name, u.full_name AS author_name
+               FROM announcements a
+               JOIN properties p ON p.id = a.property_id
+               JOIN users u ON u.id = a.created_by
+               WHERE a.organization_id = ?
+               ORDER BY a.published_at DESC""",
+            (actor.organization_id,),
+        ).fetchall()
+        return [dict(r) for r in rows if not property_id or r["property_id"] == property_id]
+
+    def list_complaints(self, actor: ActorContext, property_id: Optional[str] = None, status: Optional[str] = None) -> List[Dict[str, Any]]:
+        self._require_permission(actor, "property:read")
+        rows = self.conn.execute(
+            """SELECT c.*, p.name AS property_name, r.room_number, tn.full_name AS tenant_name
+               FROM complaints c
+               JOIN properties p ON p.id = c.property_id
+               JOIN rooms r ON r.id = c.room_id
+               JOIN tenants tn ON tn.id = c.tenant_id
+               WHERE c.organization_id = ?
+               ORDER BY c.created_at DESC""",
+            (actor.organization_id,),
+        ).fetchall()
+        results = []
+        for r in rows:
+            if property_id and r["property_id"] != property_id:
+                continue
+            if status and r["status"] != status:
+                continue
+            results.append(dict(r))
+        return results
+
+    def get_dashboard_overview(self, actor: ActorContext) -> Dict[str, Any]:
+        self._require_permission(actor, "property:read")
+        properties = self.list_properties(actor)
+        total_active_beds = sum(p["total_active_beds"] for p in properties)
+        occupied_beds = sum(p["occupied_beds"] for p in properties)
+        available_beds = sum(p["available_beds"] for p in properties)
+        maintenance_beds = sum(p["maintenance_beds"] for p in properties)
+        occupancy_pct = round((occupied_beds / total_active_beds) * 100.0, 2) if total_active_beds > 0 else 0.0
+
+        obs = self.conn.execute(
+            "SELECT amount_due, amount_allocated FROM rent_obligations WHERE organization_id = ?",
+            (actor.organization_id,),
+        ).fetchall()
+        total_due = sum((to_inr(o["amount_due"]) for o in obs), Decimal("0.00"))
+        total_allocated = sum((to_inr(o["amount_allocated"]) for o in obs), Decimal("0.00"))
+        pending_dues = max(Decimal("0.00"), total_due - total_allocated)
+
+        rent_pmts = self.conn.execute(
+            "SELECT amount FROM payments WHERE organization_id = ? AND verification_status != 'REVERSED' AND payment_category = 'RENT'",
+            (actor.organization_id,),
+        ).fetchall()
+        rent_collected = sum((to_inr(p["amount"]) for p in rent_pmts), Decimal("0.00"))
+
+        deposits = self.conn.execute(
+            "SELECT collected_amount, deducted_amount, refunded_amount FROM security_deposits WHERE organization_id = ?",
+            (actor.organization_id,),
+        ).fetchall()
+        deposits_held = sum(
+            (to_inr(d["collected_amount"]) - to_inr(d["deducted_amount"]) - to_inr(d["refunded_amount"]) for d in deposits),
+            Decimal("0.00"),
+        )
+
+        active_tenancies = self.conn.execute(
+            "SELECT COUNT(*) AS cnt FROM tenancies WHERE organization_id = ? AND status IN ('ACTIVE', 'NOTICE_PERIOD')",
+            (actor.organization_id,),
+        ).fetchone()["cnt"]
+        open_complaints = self.conn.execute(
+            "SELECT COUNT(*) AS cnt FROM complaints WHERE organization_id = ? AND status IN ('OPEN', 'ASSIGNED', 'IN_PROGRESS')",
+            (actor.organization_id,),
+        ).fetchone()["cnt"]
+
+        return {
+            "properties_count": len(properties),
+            "active_tenancies": active_tenancies,
+            "total_active_beds": total_active_beds,
+            "occupied_beds": occupied_beds,
+            "available_beds": available_beds,
+            "maintenance_beds": maintenance_beds,
+            "occupancy_percentage": occupancy_pct,
+            "rent_collected": str(rent_collected),
+            "pending_dues": str(pending_dues),
+            "security_deposits_held": str(deposits_held),
+            "open_complaints": open_complaints,
+            "properties": properties,
+        }
+
+    def get_financial_summary(self, actor: ActorContext) -> Dict[str, Any]:
+        self._require_permission(actor, "reports:financial")
+        overview = self.get_dashboard_overview(actor)
+        by_method_rows = self.conn.execute(
+            """SELECT payment_method, COUNT(*) AS count, COALESCE(SUM(CAST(amount AS REAL)), 0) AS total
+               FROM payments
+               WHERE organization_id = ? AND verification_status != 'REVERSED' AND payment_category = 'RENT'
+               GROUP BY payment_method""",
+            (actor.organization_id,),
+        ).fetchall()
+        return {
+            "rent_collected": overview["rent_collected"],
+            "pending_dues": overview["pending_dues"],
+            "security_deposits_held": overview["security_deposits_held"],
+            "by_payment_method": [
+                {"method": r["payment_method"], "count": r["count"], "total": str(to_inr(f"{r['total']:.2f}"))}
+                for r in by_method_rows
+            ],
+        }
+
+    def get_occupancy_summary(self, actor: ActorContext) -> Dict[str, Any]:
+        self._require_permission(actor, "property:read")
+        overview = self.get_dashboard_overview(actor)
+        return {
+            "total_active_beds": overview["total_active_beds"],
+            "occupied_beds": overview["occupied_beds"],
+            "available_beds": overview["available_beds"],
+            "maintenance_beds": overview["maintenance_beds"],
+            "occupancy_percentage": overview["occupancy_percentage"],
+            "properties": overview["properties"],
+        }
+
+    def list_audit_logs(self, actor: ActorContext, limit: int = 100) -> List[Dict[str, Any]]:
+        self._require_permission(actor, "property:read")
+        rows = self.conn.execute(
+            """SELECT al.*, u.full_name AS actor_name, u.email AS actor_email
+               FROM audit_logs al
+               JOIN users u ON u.id = al.actor_user_id
+               WHERE al.organization_id = ?
+               ORDER BY al.created_at DESC
+               LIMIT ?""",
+            (actor.organization_id, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
